@@ -20,6 +20,7 @@ from odp.api.models import (
     RecordModelIn,
 )
 from odp.api.models import SubmissionModelIn, SubmissionListItemModel
+from odp.config import config
 from odp.const import DOI_REGEX
 from odp.const import ODPScope, ODPMetadataSchema
 from odp.const.db import SubmissionStatus, SchemaType
@@ -125,23 +126,29 @@ async def update_submission(
 
 
 def process_nextcloud_upload_task(local_path_to_file: Path, temp_dir: Path, submission_id: int, filename: str):
+    """Push a staged file to Nextcloud. The staged copy is only removed after
+    a confirmed upload; on failure it is kept so the transfer can be retried."""
     try:
         upload_success = upload_file_to_nextcloud(local_path_to_file, submission_id, filename)
+    except Exception:
+        logger.exception(f"Uploading dataset failed for submission with ID: {submission_id}")
+        upload_success = False
 
-        if not upload_success:
-            logger.exception(f"Uploading dataset failed for submission with ID: {submission_id}: {e}")
+    if not upload_success:
+        logger.error(
+            f"Uploading dataset failed for submission with ID: {submission_id}; "
+            f"file retained in staging at {local_path_to_file}"
+        )
+        return
 
-    except Exception as e:
-        logger.exception(f"Uploading dataset failed for submission with ID: {submission_id}: {e}")
-    finally:
-        if os.path.exists(local_path_to_file):
-            os.remove(local_path_to_file)
+    if os.path.exists(local_path_to_file):
+        os.remove(local_path_to_file)
 
-        if os.path.exists(temp_dir):
-            try:
-                os.rmdir(temp_dir)
-            except OSError:
-                pass
+    if os.path.exists(temp_dir):
+        try:
+            os.rmdir(temp_dir)
+        except OSError:
+            pass
 
 
 @router.put(
@@ -156,7 +163,7 @@ async def dataset_upload(
     if not (submission := Session.get(Submission, submission_id)):
         raise HTTPException(HTTP_404_NOT_FOUND)
 
-    temp_dir = Path(f'temp_uploads/{submission_id}')
+    temp_dir = Path(config.NEXTCLOUD.STAGING_DIR) / str(submission_id)
 
     if not temp_dir.exists():
         temp_dir.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,9 @@ logger = logging.getLogger(__name__)
 
 NEXTCLOUD_FOLDER = "/UPLOAD/ODP Data Submissions/"
 
+# (connect, read) seconds; fail fast when Nextcloud is unreachable, allow slow large transfers
+UPLOAD_TIMEOUT = (10, 600)
+
 
 def upload_file_to_nextcloud(local_path_to_file, folder_name, file_name):
     if not os.path.exists(local_path_to_file):
@@ -25,7 +28,8 @@ def upload_file_to_nextcloud(local_path_to_file, folder_name, file_name):
                 webdav_url,
                 data=f,
                 auth=(config.NEXTCLOUD.USER, config.NEXTCLOUD.PASSWORD),
-                verify=True
+                verify=True,
+                timeout=UPLOAD_TIMEOUT,
             )
 
         if response.status_code == 201 or response.status_code == 204:
