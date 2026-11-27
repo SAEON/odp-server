@@ -15,6 +15,10 @@ from test.factories import SubmissionFactory
 SETTINGS = QueuerSettings(concurrency=2, max_retries=3)
 
 
+def new_submission_id() -> int:
+    return SubmissionFactory().id
+
+
 class FakeClient:
     """In-memory stand-in for a WebDAV repository."""
 
@@ -50,22 +54,21 @@ def staging_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
-def make_job(staging_dir, submission, name='data.zip', content=b'dataset', clear=False, repo=UploadTargetRepo.SAEON_REPO, **kwargs):
-    folder = staging_dir / str(submission.id)
+def make_job(staging_dir, submission_id, name='data.zip', content=b'dataset', clear=False, repo=UploadTargetRepo.SAEON_REPO, **kwargs):
+    folder = staging_dir / str(submission_id)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / name).write_bytes(content)
     job = UploadJob(
-        submission_id=submission.id,
+        submission_id=submission_id,
         target_repo=repo,
-        destination_path=f'ODP Data Submissions/{submission.id}',
-        staging_path=f'{submission.id}/{name}',
+        destination_path=f'ODP Data Submissions/{submission_id}',
+        staging_path=f'{submission_id}/{name}',
         file_name=name,
         file_size=len(content),
         sha256=hashlib.sha256(content).hexdigest(),
         clear_destination=clear,
-        status=UploadJobStatus.pending,
         retry_count=0,
-        **kwargs,
+        **{'status': UploadJobStatus.pending, **kwargs},
     )
     job.save()
     Session.commit()
@@ -82,7 +85,7 @@ def run(client, repo=UploadTargetRepo.SAEON_REPO):
 
 
 def test_uploads_pending_job(staging_dir):
-    submission = SubmissionFactory()
+    submission = new_submission_id()
     job_id = make_job(staging_dir, submission)
     client = FakeClient()
 
@@ -91,12 +94,12 @@ def test_uploads_pending_job(staging_dir):
     job = reload(job_id)
     assert job.status == UploadJobStatus.uploaded
     assert job.uploaded_at is not None
-    assert client.files == {f'ODP Data Submissions/{submission.id}/data.zip': b'dataset'}
-    assert client.folders == [f'ODP Data Submissions/{submission.id}']
+    assert client.files == {f'ODP Data Submissions/{submission}/data.zip': b'dataset'}
+    assert client.folders == [f'ODP Data Submissions/{submission}']
 
 
 def test_unhealthy_remote_leaves_jobs_untouched(staging_dir):
-    job_id = make_job(staging_dir, SubmissionFactory())
+    job_id = make_job(staging_dir, new_submission_id())
 
     run(FakeClient(healthy=False))
 
@@ -106,7 +109,7 @@ def test_unhealthy_remote_leaves_jobs_untouched(staging_dir):
 
 
 def test_outage_during_upload_is_not_counted(staging_dir):
-    job_id = make_job(staging_dir, SubmissionFactory())
+    job_id = make_job(staging_dir, new_submission_id())
 
     run(FakeClient(upload_error=ConnectivityError('connection reset')))
 
@@ -117,7 +120,7 @@ def test_outage_during_upload_is_not_counted(staging_dir):
 
 
 def test_upload_error_counts_and_stops_at_max_retries(staging_dir):
-    job_id = make_job(staging_dir, SubmissionFactory())
+    job_id = make_job(staging_dir, new_submission_id())
     client = FakeClient(upload_error=WebDAVError('PUT: HTTP 403'))
 
     for expected in (1, 2, 3):
@@ -133,7 +136,7 @@ def test_upload_error_counts_and_stops_at_max_retries(staging_dir):
 
 
 def test_failed_job_is_retried_and_succeeds(staging_dir):
-    job_id = make_job(staging_dir, SubmissionFactory())
+    job_id = make_job(staging_dir, new_submission_id())
 
     run(FakeClient(upload_error=WebDAVError('boom')))
     assert reload(job_id).status == UploadJobStatus.failed
@@ -145,9 +148,9 @@ def test_failed_job_is_retried_and_succeeds(staging_dir):
 
 
 def test_corrupted_staged_file_fails_permanently(staging_dir):
-    submission = SubmissionFactory()
+    submission = new_submission_id()
     job_id = make_job(staging_dir, submission)
-    (staging_dir / str(submission.id) / 'data.zip').write_bytes(b'DATASET')  # same size, different bytes
+    (staging_dir / str(submission) / 'data.zip').write_bytes(b'DATASET')  # same size, different bytes
     client = FakeClient()
 
     run(client)
@@ -159,9 +162,9 @@ def test_corrupted_staged_file_fails_permanently(staging_dir):
 
 
 def test_missing_staged_file_fails_permanently(staging_dir):
-    submission = SubmissionFactory()
+    submission = new_submission_id()
     job_id = make_job(staging_dir, submission)
-    (staging_dir / str(submission.id) / 'data.zip').unlink()
+    (staging_dir / str(submission) / 'data.zip').unlink()
 
     run(FakeClient())
 
@@ -171,22 +174,22 @@ def test_missing_staged_file_fails_permanently(staging_dir):
 
 
 def test_destination_cleared_once_per_group(staging_dir):
-    submission = SubmissionFactory()
+    submission = new_submission_id()
     first = make_job(staging_dir, submission, name='a.zip', content=b'aaa', clear=True)
     second = make_job(staging_dir, submission, name='b.zip', content=b'bbbb', clear=True)
     client = FakeClient()
-    client.files[f'ODP Data Submissions/{submission.id}/old.zip'] = b'stale'
+    client.files[f'ODP Data Submissions/{submission}/old.zip'] = b'stale'
 
     run(client)
 
-    assert client.cleared == [f'ODP Data Submissions/{submission.id}']
-    assert sorted(client.files) == [f'ODP Data Submissions/{submission.id}/a.zip',
-                                    f'ODP Data Submissions/{submission.id}/b.zip']
+    assert client.cleared == [f'ODP Data Submissions/{submission}']
+    assert sorted(client.files) == [f'ODP Data Submissions/{submission}/a.zip',
+                                    f'ODP Data Submissions/{submission}/b.zip']
     assert reload(first).status == reload(second).status == UploadJobStatus.uploaded
 
 
 def test_unconfigured_repo_jobs_stay_pending(staging_dir):
-    job_id = make_job(staging_dir, SubmissionFactory(), repo=UploadTargetRepo.MIMS_REPO)
+    job_id = make_job(staging_dir, new_submission_id(), repo=UploadTargetRepo.MIMS_REPO)
 
     run(FakeClient())  # factory only configures SAEON_REPO
 
@@ -196,7 +199,7 @@ def test_unconfigured_repo_jobs_stay_pending(staging_dir):
 
 
 def test_recover_stale_syncing_jobs(staging_dir):
-    submission = SubmissionFactory()
+    submission = new_submission_id()
     stale = make_job(staging_dir, submission, name='stale.zip', status=UploadJobStatus.syncing)
     fresh = make_job(staging_dir, submission, name='fresh.zip', status=UploadJobStatus.syncing)
     job = Session.get(UploadJob, stale)
@@ -210,7 +213,7 @@ def test_recover_stale_syncing_jobs(staging_dir):
 
 
 def test_purge_old_uploaded_files_only(staging_dir):
-    submission = SubmissionFactory()
+    submission = new_submission_id()
     old = make_job(staging_dir, submission, name='old.zip', status=UploadJobStatus.uploaded,
                    uploaded_at=datetime.now(timezone.utc) - timedelta(days=SETTINGS.retention_days + 1))
     recent = make_job(staging_dir, submission, name='recent.zip', status=UploadJobStatus.uploaded,
@@ -219,7 +222,7 @@ def test_purge_old_uploaded_files_only(staging_dir):
 
     assert purge_staged_files(SETTINGS) == 1
 
-    folder = staging_dir / str(submission.id)
+    folder = staging_dir / str(submission)
     assert not (folder / 'old.zip').exists()
     assert (folder / 'recent.zip').exists()
     assert (folder / 'pending.zip').exists()
