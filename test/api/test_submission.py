@@ -4,9 +4,9 @@ import pytest
 from sqlalchemy import select
 
 from odp.const import ODPScope
-from odp.const.db import SubmissionStatus
+from odp.const.db import SubmissionStatus, UploadJobStatus, UploadTargetRepo
 from odp.db import Session
-from odp.db.models import Submission
+from odp.db.models import Submission, UploadJob
 from test.api import assert_empty_result, assert_forbidden
 from test.factories import SubmissionFactory
 
@@ -181,7 +181,7 @@ def test_chunked_upload_flow(api, submission_batch, scopes, tmp_path, monkeypatc
     staging_dir = tmp_path / 'staging'
     datasets_dir = tmp_path / 'datasets'
     monkeypatch.setattr('odp.config.config.ODP.API.UPLOAD_STAGING_DIR', str(staging_dir))
-    monkeypatch.setattr('odp.config.config.ODP.API.DATASET_STORAGE_DIR', str(datasets_dir))
+    monkeypatch.setattr('odp.config.config.NEXTCLOUD.STAGING_DIR', str(datasets_dir))
 
     # Stub Redis cache in case TEST-redis isn't running locally
     memory_store = {}
@@ -203,12 +203,6 @@ def test_chunked_upload_flow(api, submission_batch, scopes, tmp_path, monkeypatc
             return memory_store.get(f'submission_upload/{"/".join(keys)}')
 
     monkeypatch.setattr('odp.api.routers.submission.upload_session_cache', FakeCache())
-
-    enqueued_calls = []
-    monkeypatch.setattr(
-        'odp.api.routers.submission.enqueue_dataset_upload',
-        lambda **kwargs: enqueued_calls.append(kwargs),
-    )
 
     chunk_0 = b'hello '
     chunk_1 = b'world!'
@@ -274,10 +268,12 @@ def test_chunked_upload_flow(api, submission_batch, scopes, tmp_path, monkeypatc
 
     Session.expire_all()
     assert Session.get(Submission, target.id).dataset_file_name == file_name
-    assert len(enqueued_calls) == 1
-    assert enqueued_calls[0]['submission_id'] == target.id
-    assert enqueued_calls[0]['file_name'] == file_name
-    assert enqueued_calls[0]['file_size'] == len(full_content)
+    job = Session.execute(select(UploadJob).where(UploadJob.submission_id == target.id)).scalar_one()
+    assert job.file_name == file_name
+    assert job.file_size == len(full_content)
+    assert job.target_repo == UploadTargetRepo.SAEON_REPO
+    assert job.status == UploadJobStatus.pending
+    assert job.clear_destination is True
 
 
 @pytest.mark.require_scope(ODPScope.SUBMISSION_WRITE)
@@ -287,7 +283,7 @@ def test_chunked_upload_missing_chunk_fails(api, submission_batch, scopes, tmp_p
 
     target = submission_batch[0]
     monkeypatch.setattr('odp.config.config.ODP.API.UPLOAD_STAGING_DIR', str(tmp_path / 'staging'))
-    monkeypatch.setattr('odp.config.config.ODP.API.DATASET_STORAGE_DIR', str(tmp_path / 'datasets'))
+    monkeypatch.setattr('odp.config.config.NEXTCLOUD.STAGING_DIR', str(tmp_path / 'datasets'))
 
     memory_store = {}
 

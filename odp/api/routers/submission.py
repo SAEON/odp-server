@@ -1,22 +1,25 @@
-import os
 import shutil
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 import logging
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Header, Request, UploadFile, File, Query, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Header, Request, UploadFile, File, Query
 from jschon import JSON, URI
 from sqlalchemy import select
-from starlette.status import HTTP_400_BAD_REQUEST, HTTP_403_FORBIDDEN, HTTP_404_NOT_FOUND
+from starlette.concurrency import run_in_threadpool
+from starlette.status import HTTP_400_BAD_REQUEST, HTTP_403_FORBIDDEN, HTTP_404_NOT_FOUND, HTTP_422_UNPROCESSABLE_ENTITY
 
 from odp.api.lib.auth import Authorize, Authorized
-from odp.api.lib.dataset_queue import enqueue_dataset_upload, notify_dataset_deleted
-from odp.api.lib.nextcloud import upload_file_to_nextcloud, delete_folder_from_nextcloud
+from odp.api.lib.nextcloud import delete_folder_from_nextcloud
 from odp.api.lib.paging import Paginator
 from odp.api.lib.record import create_new_record
 from odp.api.lib.schema import get_metadata_schema
+from odp.api.lib.upload_queue import assert_not_syncing, discard_other_uploads, inspect_staged_file, remove_submission_uploads, save_upload_job, submission_destination
+from odp.api.lib.upload_staging import staging_root
 from odp.api.lib.utils import remove_empty_elements
 from odp.api.models import (
     ChunkedUploadChunkOut,
@@ -28,10 +31,11 @@ from odp.api.models import (
     SubmissionListItemModel,
     SubmissionModelIn,
 )
+from odp.api.routers.upload_job import upload_job_model
 from odp.config import config
 from odp.const import DOI_REGEX
 from odp.const import ODPScope, ODPMetadataSchema
-from odp.const.db import SubmissionStatus, SchemaType
+from odp.const.db import SubmissionStatus, SchemaType, UploadTargetRepo
 from odp.db import Session
 from odp.db.models import Submission, Schema
 from odp.lib.cache import Cache
@@ -66,7 +70,7 @@ def _staging_dir(submission_id: int, upload_id: str) -> Path:
 
 
 def _dataset_dir(submission_id: int) -> Path:
-    return Path(config.ODP.API.DATASET_STORAGE_DIR) / str(submission_id)
+    return staging_root() / str(submission_id)
 
 
 def submission_list_item_model(submission: Submission) -> SubmissionListItemModel:
@@ -161,61 +165,65 @@ async def update_submission(
     return submission
 
 
-def process_nextcloud_upload_task(local_path_to_file: Path, temp_dir: Path, submission_id: int, filename: str):
-    try:
-        upload_success = upload_file_to_nextcloud(local_path_to_file, submission_id, filename)
-
-        if not upload_success:
-            logger.exception(f"Uploading dataset failed for submission with ID: {submission_id}: {e}")
-
-    except Exception as e:
-        logger.exception(f"Uploading dataset failed for submission with ID: {submission_id}: {e}")
-    finally:
-        if os.path.exists(local_path_to_file):
-            os.remove(local_path_to_file)
-
-        if os.path.exists(temp_dir):
-            try:
-                os.rmdir(temp_dir)
-            except OSError:
-                pass
-
-
 @router.put(
     '/{submission_id}/upload',
     dependencies=[Depends(Authorize(ODPScope.SUBMISSION_WRITE))],
 )
 async def dataset_upload(
         submission_id: int,
-        background_tasks: BackgroundTasks,
-        file: UploadFile = File(...)
+        file: UploadFile = File(...),
 ):
-    if not (submission := Session.get(Submission, submission_id)):
-        raise HTTPException(HTTP_404_NOT_FOUND)
+    """Stage an uploaded dataset and queue it for transfer to Nextcloud.
 
-    temp_dir = Path(f'temp_uploads/{submission_id}')
+    The file is kept in the staging area until the queuer has confirmed
+    the transfer, so uploads succeed even while Nextcloud is unavailable.
+    """
+    file_name = Path(file.filename or '').name
+    if not file_name:
+        raise HTTPException(HTTP_422_UNPROCESSABLE_ENTITY, 'A file name is required')
 
-    if not temp_dir.exists():
-        temp_dir.mkdir(parents=True, exist_ok=True)
-
-    local_path_to_file = temp_dir / Path(file.filename).name
+    folder = staging_root() / str(submission_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    # unique per request, so concurrent uploads never share a partial file
+    partial_file = folder / f'.{uuid4().hex}.part'
 
     try:
-        with open(local_path_to_file, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    finally:
+        # all awaited file work happens before any database access (see upload_queue)
+        with open(partial_file, 'wb') as buffer:
+            await run_in_threadpool(shutil.copyfileobj, file.file, buffer)
         await file.close()
+        staged = await inspect_staged_file(
+            submission_id=submission_id,
+            destination_path=submission_destination(submission_id),
+            file_path=f'{submission_id}/{partial_file.name}',
+            file_name=file_name,
+            file_size=partial_file.stat().st_size,
+        )
 
-    submission.dataset_file_name = file.filename
-    submission.save()
+        if not (submission := Session.get(Submission, submission_id)):
+            raise HTTPException(HTTP_404_NOT_FOUND)
 
-    background_tasks.add_task(
-        process_nextcloud_upload_task,
-        local_path_to_file=local_path_to_file,
-        temp_dir=temp_dir,
-        submission_id=submission_id,
-        filename=file.filename
-    )
+        # never overwrite a staged file while it is being transferred
+        assert_not_syncing(submission_id)
+        partial_file.replace(folder / file_name)
+        job = save_upload_job(
+            submission_id,
+            replace(staged, staging_path=f'{submission_id}/{file_name}'),
+            UploadTargetRepo.SAEON_REPO,
+            clear_destination=True,
+        )
+        discard_other_uploads(submission_id, keep_file_name=file_name)
+
+        submission.dataset_file_name = file.filename
+        submission.save()
+    finally:
+        partial_file.unlink(missing_ok=True)
+        try:
+            folder.rmdir()  # only succeeds if nothing was staged
+        except OSError:
+            pass
+
+    return upload_job_model(job)
 
 
 @router.post(
@@ -304,6 +312,14 @@ async def upload_chunk(
     )
 
 
+def _assemble_chunks(staging_dir: Path, total_chunks: int, partial_file: Path) -> None:
+    with open(partial_file, 'wb') as target_file:
+        for idx in range(total_chunks):
+            part_path = staging_dir / f'chunk_{idx}.part'
+            with open(part_path, 'rb') as part_file:
+                shutil.copyfileobj(part_file, target_file, length=ASSEMBLE_BUFFER_SIZE)
+
+
 @router.post(
     '/{submission_id}/upload/complete',
     response_model=ChunkedUploadCompleteOut,
@@ -313,8 +329,6 @@ async def complete_chunked_upload(
         payload: ChunkedUploadCompleteIn,
         auth: Authorized = Depends(Authorize(ODPScope.SUBMISSION_WRITE)),
 ):
-    submission = _get_authorized_submission(submission_id, auth)
-
     session = upload_session_cache.jget(str(submission_id), payload.uploadId)
     if not session:
         raise HTTPException(HTTP_404_NOT_FOUND, detail="Upload session not found or expired")
@@ -337,34 +351,44 @@ async def complete_chunked_upload(
 
     dest_dir = _dataset_dir(submission_id)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = dest_dir / safe_name
+    partial_file = dest_dir / f'.{uuid4().hex}.part'
 
-    with open(dest_path, 'wb') as target_file:
-        for idx in range(total_chunks):
-            part_path = staging_dir / f'chunk_{idx}.part'
-            with open(part_path, 'rb') as part_file:
-                shutil.copyfileobj(part_file, target_file, length=ASSEMBLE_BUFFER_SIZE)
+    try:
+        # all awaited file work happens before any database access (see upload_queue)
+        await run_in_threadpool(_assemble_chunks, staging_dir, total_chunks, partial_file)
+        assembled_size = partial_file.stat().st_size
+        if assembled_size != payload.fileSize:
+            raise HTTPException(
+                HTTP_400_BAD_REQUEST,
+                detail=f"Assembled file size ({assembled_size}) does not match expected fileSize ({payload.fileSize})",
+            )
 
-    assembled_size = dest_path.stat().st_size
-    if assembled_size != payload.fileSize:
-        dest_path.unlink(missing_ok=True)
-        raise HTTPException(
-            HTTP_400_BAD_REQUEST,
-            detail=f"Assembled file size ({assembled_size}) does not match expected fileSize ({payload.fileSize})",
+        staged = await inspect_staged_file(
+            submission_id=submission_id,
+            destination_path=submission_destination(submission_id),
+            file_path=f'{submission_id}/{partial_file.name}',
+            file_name=safe_name,
+            file_size=assembled_size,
         )
+
+        submission = _get_authorized_submission(submission_id, auth)
+        assert_not_syncing(submission_id)
+        partial_file.replace(dest_dir / safe_name)
+        save_upload_job(
+            submission_id,
+            replace(staged, staging_path=f'{submission_id}/{safe_name}'),
+            UploadTargetRepo.SAEON_REPO,
+            clear_destination=True,
+        )
+        discard_other_uploads(submission_id, keep_file_name=safe_name)
+
+        submission.dataset_file_name = safe_name
+        submission.save()
+    finally:
+        partial_file.unlink(missing_ok=True)
 
     shutil.rmtree(staging_dir, ignore_errors=True)
     upload_session_cache.redis.delete(f'{upload_session_cache.name}/{submission_id}/{payload.uploadId}')
-
-    submission.dataset_file_name = safe_name
-    submission.save()
-
-    enqueue_dataset_upload(
-        submission_id=submission_id,
-        file_name=safe_name,
-        file_path=dest_path,
-        file_size=assembled_size,
-    )
 
     return ChunkedUploadCompleteOut(
         success=True,
@@ -433,6 +457,7 @@ async def submit_submission(
 async def delete_submission(
         submission_id: int,
         user_id: str,
+        background_tasks: BackgroundTasks,
 ):
     stmt = select(Submission).where(
         Submission.id == submission_id,
@@ -445,9 +470,8 @@ async def delete_submission(
     if not submission:
         raise HTTPException(HTTP_404_NOT_FOUND)
 
-    delete_folder_from_nextcloud(submission_id)
-    notify_dataset_deleted(submission_id)
-    shutil.rmtree(_dataset_dir(submission_id), ignore_errors=True)
+    remove_submission_uploads(submission_id)
+    background_tasks.add_task(delete_folder_from_nextcloud, submission_id)
 
     submission.delete()
 
@@ -512,13 +536,13 @@ async def admin_update_submission(
 )
 async def admin_delete_submission(
         submission_id: int,
+        background_tasks: BackgroundTasks,
 ):
     if not (submission := Session.get(Submission, submission_id)):
         raise HTTPException(HTTP_404_NOT_FOUND)
 
-    delete_folder_from_nextcloud(submission_id)
-    notify_dataset_deleted(submission_id)
-    shutil.rmtree(_dataset_dir(submission_id), ignore_errors=True)
+    remove_submission_uploads(submission_id)
+    background_tasks.add_task(delete_folder_from_nextcloud, submission_id)
 
     submission.delete()
 
