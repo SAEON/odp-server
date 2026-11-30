@@ -1,35 +1,72 @@
 import os
 import shutil
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Header, Request, UploadFile, File, Query, BackgroundTasks
 from jschon import JSON, URI
 from sqlalchemy import select
-from starlette.status import HTTP_404_NOT_FOUND
+from starlette.status import HTTP_400_BAD_REQUEST, HTTP_403_FORBIDDEN, HTTP_404_NOT_FOUND
 
 from odp.api.lib.auth import Authorize, Authorized
+from odp.api.lib.dataset_queue import enqueue_dataset_upload, notify_dataset_deleted
 from odp.api.lib.nextcloud import upload_file_to_nextcloud, delete_folder_from_nextcloud
 from odp.api.lib.paging import Paginator
 from odp.api.lib.record import create_new_record
 from odp.api.lib.schema import get_metadata_schema
 from odp.api.lib.utils import remove_empty_elements
 from odp.api.models import (
+    ChunkedUploadChunkOut,
+    ChunkedUploadCompleteIn,
+    ChunkedUploadCompleteOut,
+    ChunkedUploadInitIn,
+    ChunkedUploadInitOut,
     RecordModelIn,
+    SubmissionListItemModel,
+    SubmissionModelIn,
 )
-from odp.api.models import SubmissionModelIn, SubmissionListItemModel
+from odp.config import config
 from odp.const import DOI_REGEX
 from odp.const import ODPScope, ODPMetadataSchema
 from odp.const.db import SubmissionStatus, SchemaType
 from odp.db import Session
 from odp.db.models import Submission, Schema
+from odp.lib.cache import Cache
 from odp.lib.schema import schema_catalog
 
 router = APIRouter()
 
 logger = logging.getLogger(__name__)
+upload_session_cache = Cache('submission_upload')
+
+ASSEMBLE_BUFFER_SIZE = 1024 * 1024  # 1 MiB
+
+
+def _get_authorized_submission(submission_id: int, auth: Authorized) -> Submission:
+    submission = Session.get(Submission, submission_id)
+    if not submission:
+        raise HTTPException(HTTP_404_NOT_FOUND, detail="Submission not found")
+    if auth.user_id is not None and submission.user_id != auth.user_id:
+        raise HTTPException(HTTP_403_FORBIDDEN, detail="Not authorized to modify this submission")
+    return submission
+
+
+def _sanitize_filename(filename: str) -> str:
+    safe_name = Path(filename).name
+    if not safe_name or safe_name in {'.', '..'}:
+        raise HTTPException(HTTP_400_BAD_REQUEST, detail="Invalid file name")
+    return safe_name
+
+
+def _staging_dir(submission_id: int, upload_id: str) -> Path:
+    return Path(config.ODP.API.UPLOAD_STAGING_DIR) / str(submission_id) / upload_id
+
+
+def _dataset_dir(submission_id: int) -> Path:
+    return Path(config.ODP.API.DATASET_STORAGE_DIR) / str(submission_id)
 
 
 def submission_list_item_model(submission: Submission) -> SubmissionListItemModel:
@@ -182,6 +219,161 @@ async def dataset_upload(
 
 
 @router.post(
+    '/{submission_id}/upload/init',
+    response_model=ChunkedUploadInitOut,
+)
+async def init_chunked_upload(
+        submission_id: int,
+        payload: ChunkedUploadInitIn,
+        request: Request,
+        auth: Authorized = Depends(Authorize(ODPScope.SUBMISSION_WRITE)),
+):
+    _get_authorized_submission(submission_id, auth)
+
+    if payload.fileSize <= 0 or payload.chunkSize <= 0 or payload.totalChunks <= 0:
+        raise HTTPException(HTTP_400_BAD_REQUEST, detail="fileSize, chunkSize, and totalChunks must be positive")
+
+    safe_name = _sanitize_filename(payload.fileName)
+    upload_id = str(uuid.uuid4())
+    staging_dir = _staging_dir(submission_id, upload_id)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    session_data = {
+        'uploadId': upload_id,
+        'submissionId': submission_id,
+        'fileName': safe_name,
+        'fileSize': payload.fileSize,
+        'chunkSize': payload.chunkSize,
+        'totalChunks': payload.totalChunks,
+        'created_at': datetime.now(timezone.utc).isoformat(),
+    }
+    upload_session_cache.jset(
+        str(submission_id),
+        upload_id,
+        value=session_data,
+        expiry=config.ODP.API.UPLOAD_SESSION_TTL,
+    )
+
+    upload_url = str(request.url_for('dataset_upload_chunk', submission_id=submission_id))
+    return ChunkedUploadInitOut(
+        uploadId=upload_id,
+        chunkSize=payload.chunkSize,
+        totalChunks=payload.totalChunks,
+        uploadUrl=upload_url,
+    )
+
+
+@router.put(
+    '/{submission_id}/upload/chunk',
+    name='dataset_upload_chunk',
+    response_model=ChunkedUploadChunkOut,
+)
+async def upload_chunk(
+        submission_id: int,
+        request: Request,
+        x_upload_id: str = Header(..., alias='x-upload-id'),
+        x_chunk_index: int = Header(..., alias='x-chunk-index'),
+        x_total_chunks: Optional[int] = Header(None, alias='x-total-chunks'),
+        x_chunk_offset: Optional[int] = Header(None, alias='x-chunk-offset'),
+        x_file_name: Optional[str] = Header(None, alias='x-file-name'),
+):
+    # Authorized via the secret uploadId capability ticket issued by /upload/init
+    session = upload_session_cache.jget(str(submission_id), x_upload_id)
+    if not session or session.get('submissionId') != submission_id:
+        raise HTTPException(HTTP_404_NOT_FOUND, detail="Upload session not found or expired")
+
+    total_chunks = session['totalChunks']
+    if x_chunk_index < 0 or x_chunk_index >= total_chunks:
+        raise HTTPException(HTTP_400_BAD_REQUEST, detail="Invalid chunk index")
+
+    if x_total_chunks is not None and x_total_chunks != total_chunks:
+        raise HTTPException(HTTP_400_BAD_REQUEST, detail="Total chunks mismatch")
+
+    staging_dir = _staging_dir(submission_id, x_upload_id)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    chunk_path = staging_dir / f'chunk_{x_chunk_index}.part'
+
+    with open(chunk_path, 'wb') as out_file:
+        async for chunk_bytes in request.stream():
+            if chunk_bytes:
+                out_file.write(chunk_bytes)
+
+    return ChunkedUploadChunkOut(
+        success=True,
+        chunkIndex=x_chunk_index,
+    )
+
+
+@router.post(
+    '/{submission_id}/upload/complete',
+    response_model=ChunkedUploadCompleteOut,
+)
+async def complete_chunked_upload(
+        submission_id: int,
+        payload: ChunkedUploadCompleteIn,
+        auth: Authorized = Depends(Authorize(ODPScope.SUBMISSION_WRITE)),
+):
+    submission = _get_authorized_submission(submission_id, auth)
+
+    session = upload_session_cache.jget(str(submission_id), payload.uploadId)
+    if not session:
+        raise HTTPException(HTTP_404_NOT_FOUND, detail="Upload session not found or expired")
+
+    safe_name = _sanitize_filename(payload.fileName)
+    total_chunks = session['totalChunks']
+    if payload.totalChunks != total_chunks:
+        raise HTTPException(HTTP_400_BAD_REQUEST, detail="Total chunks mismatch")
+
+    staging_dir = _staging_dir(submission_id, payload.uploadId)
+    missing_chunks = [
+        idx for idx in range(total_chunks)
+        if not (staging_dir / f'chunk_{idx}.part').is_file()
+    ]
+    if missing_chunks:
+        raise HTTPException(
+            HTTP_400_BAD_REQUEST,
+            detail=f"Missing chunk(s): {missing_chunks}",
+        )
+
+    dest_dir = _dataset_dir(submission_id)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / safe_name
+
+    with open(dest_path, 'wb') as target_file:
+        for idx in range(total_chunks):
+            part_path = staging_dir / f'chunk_{idx}.part'
+            with open(part_path, 'rb') as part_file:
+                shutil.copyfileobj(part_file, target_file, length=ASSEMBLE_BUFFER_SIZE)
+
+    assembled_size = dest_path.stat().st_size
+    if assembled_size != payload.fileSize:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            HTTP_400_BAD_REQUEST,
+            detail=f"Assembled file size ({assembled_size}) does not match expected fileSize ({payload.fileSize})",
+        )
+
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    upload_session_cache.redis.delete(f'{upload_session_cache.name}/{submission_id}/{payload.uploadId}')
+
+    submission.dataset_file_name = safe_name
+    submission.save()
+
+    enqueue_dataset_upload(
+        submission_id=submission_id,
+        file_name=safe_name,
+        file_path=dest_path,
+        file_size=assembled_size,
+    )
+
+    return ChunkedUploadCompleteOut(
+        success=True,
+        fileName=safe_name,
+        fileSize=assembled_size,
+    )
+
+
+@router.post(
     '/{submission_id}/dataset_url',
     dependencies=[Depends(Authorize(ODPScope.SUBMISSION_WRITE))],
 )
@@ -254,6 +446,8 @@ async def delete_submission(
         raise HTTPException(HTTP_404_NOT_FOUND)
 
     delete_folder_from_nextcloud(submission_id)
+    notify_dataset_deleted(submission_id)
+    shutil.rmtree(_dataset_dir(submission_id), ignore_errors=True)
 
     submission.delete()
 
@@ -323,6 +517,8 @@ async def admin_delete_submission(
         raise HTTPException(HTTP_404_NOT_FOUND)
 
     delete_folder_from_nextcloud(submission_id)
+    notify_dataset_deleted(submission_id)
+    shutil.rmtree(_dataset_dir(submission_id), ignore_errors=True)
 
     submission.delete()
 
