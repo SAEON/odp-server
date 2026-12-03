@@ -262,7 +262,16 @@ async def init_chunked_upload(
         expiry=config.ODP.API.UPLOAD_SESSION_TTL,
     )
 
-    upload_url = str(request.url_for('dataset_upload_chunk', submission_id=submission_id))
+    if config.ODP.API_URL:
+        upload_url = f"{str(config.ODP.API_URL).rstrip('/')}/submission/{submission_id}/upload/chunk"
+    else:
+        chunk_url = request.url_for('dataset_upload_chunk', submission_id=submission_id)
+        if forwarded_proto := request.headers.get('x-forwarded-proto'):
+            chunk_url = chunk_url.replace(scheme=forwarded_proto)
+        if forwarded_prefix := request.headers.get('x-forwarded-prefix', '').rstrip('/'):
+            if not chunk_url.path.startswith(forwarded_prefix):
+                chunk_url = chunk_url.replace(path=f'{forwarded_prefix}{chunk_url.path}')
+        upload_url = str(chunk_url)
     return ChunkedUploadInitOut(
         uploadId=upload_id,
         chunkSize=payload.chunkSize,
