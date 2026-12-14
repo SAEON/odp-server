@@ -1,7 +1,7 @@
 """decouple_auth_tables_for_keycloak
 
 Revision ID: c4f91e7a2b10
-Revises: 8a386c42418d
+Revises: 5c1e9a7d2b40
 Create Date: 2026-10-20 14:25:00.000000
 
 """
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = 'c4f91e7a2b10'
-down_revision = '8a386c42418d'
+down_revision = '5c1e9a7d2b40'
 branch_labels = None
 depends_on = None
 
