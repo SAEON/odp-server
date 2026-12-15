@@ -17,14 +17,16 @@ def get_client(repo: UploadTargetRepo) -> Optional[WebDAVClient]:
             str(config.NEXTCLOUD.URL),
             config.NEXTCLOUD.USER,
             config.NEXTCLOUD.PASSWORD,
+            root=config.NEXTCLOUD.FOLDER,
         )
 
     if repo == UploadTargetRepo.MIMS_REPO:
         url = os.environ.get('MIMS_NEXTCLOUD_URL')
         user = os.environ.get('MIMS_NEXTCLOUD_USER')
         password = os.environ.get('MIMS_NEXTCLOUD_PASSWORD')
-        if not (url and user and password):
+        folder = os.environ.get('MIMS_NEXTCLOUD_FOLDER')
+        if not (url and user and password and folder):
             return None
-        return WebDAVClient(url, user, password, root=os.environ.get('MIMS_NEXTCLOUD_ROOT', 'UPLOAD'))
+        return WebDAVClient(url, user, password, root=folder)
 
     return None
