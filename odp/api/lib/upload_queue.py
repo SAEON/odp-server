@@ -9,7 +9,6 @@ from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 from starlette.status import HTTP_404_NOT_FOUND, HTTP_409_CONFLICT, HTTP_422_UNPROCESSABLE_ENTITY
 
-from odp.api.lib.nextcloud import NEXTCLOUD_SUBMISSIONS_FOLDER
 from odp.api.lib.upload_staging import normalize_destination, resolve_staged_file, sha256_file, staging_root
 from odp.const.db import UploadJobStatus, UploadTargetRepo
 from odp.db import Session
@@ -48,8 +47,8 @@ class StagedFile:
 
 
 def submission_destination(submission_id: int) -> str:
-    """The only remote folder a submission's files may be sent to."""
-    return f'{NEXTCLOUD_SUBMISSIONS_FOLDER}/{submission_id}'
+    """The only remote subfolder a submission's files may be sent to (under the repo's configured folder)."""
+    return str(submission_id)
 
 
 async def inspect_staged_file(
@@ -73,7 +72,6 @@ async def inspect_staged_file(
     # The worker may clear the destination folder, so a caller must not be able to
     # name any other folder, nor send another submission's files.
     expected = submission_destination(submission_id)
-    destination_path = destination_path.removeprefix('UPLOAD/')  # the worker adds the root
     if destination_path != expected:
         raise HTTPException(HTTP_422_UNPROCESSABLE_ENTITY, f"destination_path must be '{expected}'")
 

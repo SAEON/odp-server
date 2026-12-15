@@ -29,7 +29,7 @@ def payload(submission, file_path, size, **overrides):
     return {
         'submission_id': submission.id,
         'target_repo': 'SAEON_REPO',
-        'destination_path': f'/ODP Data Submissions/{submission.id}/',
+        'destination_path': f'/{submission.id}/',
         'file_path': file_path,
         'file_name': 'data.zip',
         'file_size': size,
@@ -50,7 +50,7 @@ def test_enqueue_upload_job(api, staging_dir, scopes):
         assert r.status_code == 200
         assert r.json()['status'] == 'pending'
         assert r.json()['sha256'] == hashlib.sha256(content).hexdigest()
-        assert r.json()['destination_path'] == f'ODP Data Submissions/{submission.id}'
+        assert r.json()['destination_path'] == str(submission.id)
         assert r.json()['staging_path'] == file_path
         Session.expire_all()
         job = Session.execute(select(UploadJob)).scalar_one()
@@ -105,7 +105,7 @@ def test_reenqueue_while_syncing_conflicts(api, staging_dir):
 def test_enqueue_unknown_submission(api, staging_dir):
     file_path, content = stage_file(staging_dir, 999999)
     body = {
-        'submission_id': 999999, 'target_repo': 'SAEON_REPO', 'destination_path': 'ODP Data Submissions/999999',
+        'submission_id': 999999, 'target_repo': 'SAEON_REPO', 'destination_path': '999999',
         'file_path': file_path, 'file_name': 'data.zip', 'file_size': len(content),
     }
     assert api([ODPScope.SUBMISSION_WRITE]).post('/upload_job/', json=body).status_code == 404
@@ -244,7 +244,7 @@ def test_dataset_upload_stages_and_enqueues(api, staging_dir):
     job = Session.execute(select(UploadJob)).scalar_one()
     assert job.status == UploadJobStatus.pending
     assert job.clear_destination is True
-    assert job.destination_path == f'ODP Data Submissions/{submission.id}'
+    assert job.destination_path == str(submission.id)
     assert job.sha256 == hashlib.sha256(b'payload').hexdigest()
     assert Session.get(type(submission), submission.id).dataset_file_name == 'big data.zip'
 
@@ -292,7 +292,7 @@ def test_delete_submission_removes_staged_files_and_jobs(api, staging_dir, monke
 
 
 @pytest.mark.parametrize('destination', [
-    'ODP Data Submissions', 'ODP Data Submissions/{other}', 'ODP Data Submissions/{own}/sub', 'Somewhere else/{own}',
+    'ODP Data Submissions', '{other}', '{own}/sub', 'Somewhere else/{own}',
 ])
 def test_enqueue_rejects_other_destinations(api, staging_dir, destination):
     submission, other = SubmissionFactory(), SubmissionFactory()
@@ -310,12 +310,3 @@ def test_enqueue_rejects_another_submissions_file(api, staging_dir):
     r = api([ODPScope.SUBMISSION_WRITE]).post('/upload_job/', json=payload(submission, other_path, len(content)))
     assert r.status_code == 422
     assert Session.execute(select(UploadJob)).first() is None
-
-
-def test_enqueue_accepts_upload_prefixed_destination(api, staging_dir):
-    submission = SubmissionFactory()
-    file_path, content = stage_file(staging_dir, submission.id)
-    r = api([ODPScope.SUBMISSION_WRITE]).post('/upload_job/', json=payload(
-        submission, file_path, len(content), destination_path=f'/UPLOAD/ODP Data Submissions/{submission.id}/'))
-    assert r.status_code == 200
-    assert r.json()['destination_path'] == f'ODP Data Submissions/{submission.id}'

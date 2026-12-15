@@ -61,7 +61,7 @@ def make_job(staging_dir, submission_id, name='data.zip', content=b'dataset', cl
     job = UploadJob(
         submission_id=submission_id,
         target_repo=repo,
-        destination_path=f'ODP Data Submissions/{submission_id}',
+        destination_path=str(submission_id),
         staging_path=f'{submission_id}/{name}',
         file_name=name,
         file_size=len(content),
@@ -94,8 +94,8 @@ def test_uploads_pending_job(staging_dir):
     job = reload(job_id)
     assert job.status == UploadJobStatus.uploaded
     assert job.uploaded_at is not None
-    assert client.files == {f'ODP Data Submissions/{submission}/data.zip': b'dataset'}
-    assert client.folders == [f'ODP Data Submissions/{submission}']
+    assert client.files == {f'{submission}/data.zip': b'dataset'}
+    assert client.folders == [str(submission)]
 
 
 def test_unhealthy_remote_leaves_jobs_untouched(staging_dir):
@@ -178,13 +178,13 @@ def test_destination_cleared_once_per_group(staging_dir):
     first = make_job(staging_dir, submission, name='a.zip', content=b'aaa', clear=True)
     second = make_job(staging_dir, submission, name='b.zip', content=b'bbbb', clear=True)
     client = FakeClient()
-    client.files[f'ODP Data Submissions/{submission}/old.zip'] = b'stale'
+    client.files[f'{submission}/old.zip'] = b'stale'
 
     run(client)
 
-    assert client.cleared == [f'ODP Data Submissions/{submission}']
-    assert sorted(client.files) == [f'ODP Data Submissions/{submission}/a.zip',
-                                    f'ODP Data Submissions/{submission}/b.zip']
+    assert client.cleared == [str(submission)]
+    assert sorted(client.files) == [f'{submission}/a.zip',
+                                    f'{submission}/b.zip']
     assert reload(first).status == reload(second).status == UploadJobStatus.uploaded
 
 
